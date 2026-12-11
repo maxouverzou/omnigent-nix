@@ -45,10 +45,7 @@ let
               (lib.getExe cfg.package)
               action
             ]
-            ++ lib.optionals (action == "login") [
-              "--server"
-              cfg.serverUrl
-            ]
+            ++ lib.optional (action == "login") cfg.serverUrl
           )}
       '';
     };

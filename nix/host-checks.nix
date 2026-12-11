@@ -161,7 +161,7 @@ in
       machine.wait_until_fails("systemctl is-active omnigent-host-interactive.service", timeout=30)
       machine.succeed("script -q -e -c omnigent-host-login /dev/null")
       machine.succeed("test $(stat -c %U /home/alice/login-result) = alice")
-      machine.succeed("grep -x -- --server /home/alice/login-result; grep -x https://omnigent.example.test /home/alice/login-result")
+      machine.succeed("test $(wc -l < /home/alice/login-result) = 2; grep -x login /home/alice/login-result; grep -x https://omnigent.example.test /home/alice/login-result")
       machine.succeed("test $(stat -c %a /run/host-helper.env) = 600")
       machine.fail("systemctl is-active omnigent-host")
     '';
@@ -179,6 +179,7 @@ in
       environment.systemPackages = [
         pkgs.curl
         pkgs.jq
+        pkgs.util-linux
       ];
       virtualisation.memorySize = 4096;
     };
@@ -196,6 +197,9 @@ in
       assert machine.succeed("sha256sum /var/lib/omnigent-host/.omnigent/config.yaml") == before
       machine.succeed("systemd-run --wait --pipe -p User=omnigent-host -p Environment=HOME=/var/lib/omnigent-host ${pkgs.bubblewrap}/bin/bwrap --unshare-user --ro-bind / / ${pkgs.coreutils}/bin/true")
       machine.succeed("systemd-run --wait --pipe -p User=omnigent-host -p Environment=HOME=/var/lib/omnigent-host ${pkgs.bash}/bin/bash -c '${pkgs.tmux}/bin/tmux -L test new-session -d -s test && ${pkgs.tmux}/bin/tmux -L test has-session -t test && ${pkgs.tmux}/bin/tmux -L test kill-server'")
+      machine.succeed("systemctl stop omnigent-host")
+      machine.succeed("script -q -e -c omnigent-host-login /dev/null")
+      machine.succeed("test $(stat -c %U /var/lib/omnigent-host/.omnigent/config.yaml) = omnigent-host")
     '';
   };
 }

@@ -43,6 +43,12 @@
           imports = [ ./nix/modules/omnigent.nix ];
           services.omnigent.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.omnigent;
         };
+        omnigent-host = { pkgs, lib, ... }: {
+          imports = [ ./nix/modules/omnigent-host.nix ];
+          services.omnigent-host.package =
+            lib.mkDefault
+              self.packages.${pkgs.stdenv.hostPlatform.system}.omnigent;
+        };
         default = omnigent;
       };
       checks.x86_64-linux =
@@ -54,6 +60,12 @@
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
           inherit nixpkgs;
           module = self.nixosModules.omnigent;
+        })
+        // (import ./nix/host-checks.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit nixpkgs;
+          module = self.nixosModules.omnigent-host;
+          serverModule = self.nixosModules.omnigent;
         });
       devShells = forAllSystems (system: {
         default = import ./nix/dev-shell.nix {

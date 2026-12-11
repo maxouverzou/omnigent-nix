@@ -1,10 +1,10 @@
 # omnigent-nix
 
-A Nix flake for [Omnigent](https://github.com/omnigent-ai/omnigent), with a package and a NixOS service module.
+A Nix flake for [Omnigent](https://github.com/omnigent-ai/omnigent), with a package and NixOS modules for the server and agent host.
 It packages Omnigent 0.25.0 with its web UI for `x86_64-linux`.
 
-The module runs the server with local SQLite storage. It does not configure an
-agent host or install external agent tools. Optional Python extras, including
+The server module runs with local SQLite storage. A separate host module runs
+agents and connects to a local or remote server. Optional Python extras, including
 PostgreSQL and cloud providers, are not included.
 
 ## Run without NixOS
@@ -18,13 +18,13 @@ nix run github:maxouverzou/omnigent-nix#omnigent -- server --no-open
 The web UI is available at <http://127.0.0.1:6767>. Omnigent stores its state in
 your home directory. The command runs in the foreground.
 
-## NixOS configuration
+## NixOS server
 
-The NixOS module uses the package from this flake. In your system flake,
-add `inputs.omnigent.url = "github:maxouverzou/omnigent-nix"`.
-Pass `inputs` through `nixosSystem.specialArgs` for these module examples.
+Both modules use the package from this flake. Add
+`inputs.omnigent.url = "github:maxouverzou/omnigent-nix"` to your system flake.
+Pass `inputs` through `nixosSystem.specialArgs` for the module examples.
 
-This configuration enables the service:
+This configuration enables the server without an agent host:
 
 ```nix
 { inputs, ... }:
@@ -153,6 +153,111 @@ The environment secret contains `OMNIGENT_AUTH_ENABLED=1` in systemd Environment
 The service reads both secrets at startup. A restart reloads the files but does
 not reset an existing admin password. The module does not require sops-nix.
 
+## NixOS agent host
+
+The host connects to a server and runs agents on this machine.
+The server and host can run on the same machine or separate machines.
+
+Caution: Server-authorized users can execute commands as the host's Unix account.
+Use a dedicated account unless you intend to grant access to an existing account's projects and credentials.
+Keep the host account and state separate from the server.
+
+This configuration runs a server and host on the same machine:
+
+```nix
+{ inputs, ... }:
+{
+  imports = [
+    inputs.omnigent.nixosModules.omnigent
+    inputs.omnigent.nixosModules.omnigent-host
+  ];
+
+  services.omnigent.enable = true;
+  services.omnigent-host.enable = true;
+}
+```
+
+The host connects to `http://127.0.0.1:6767` by default. For a remote server,
+import only `nixosModules.omnigent-host` and set `services.omnigent-host.serverUrl`.
+The service runs in the foreground with `--no-open` and `--non-interactive`.
+
+### Host options
+
+All options are under `services.omnigent-host`:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `enable` | `false` | Start the agent host at boot. |
+| `package` | This flake's package | Select the executable. |
+| `user` | `"omnigent-host"` | Select a non-root account. |
+| `group` | `"omnigent-host"` | Select the service group. |
+| `home` | `"/var/lib/omnigent-host"` for the default user | Set the home directory. Custom users default to their account's home. |
+| `serverUrl` | `"http://127.0.0.1:6767"` | Select the server explicitly. |
+| `packages` | `[]` | Add tools to PATH alongside Git, tmux, and bubblewrap. |
+| `environmentFile` | `null` | Read runtime environment variables, including provider secrets. |
+
+The module creates the default user and group. Custom users and groups must
+exist before the service starts. For a custom user, `home` defaults to
+`users.users.<name>.home`. Set `home` explicitly for accounts managed outside NixOS.
+The module leaves custom account definitions and home permissions unchanged.
+
+Git, tmux, and bubblewrap are on the service's PATH. Add agent CLIs and project
+tools through `packages`. The host permits access to the account's projects and
+home directory. It also permits the user namespaces that bubblewrap requires.
+
+The host stores identity and configuration in `$HOME/.omnigent/config.yaml` and
+server login tokens in `$HOME/.omnigent/auth_tokens.json`. Back up `$HOME/.omnigent`
+to preserve registration and credentials. Host logs are available through `journalctl -u omnigent-host`.
+
+### Configure credentials
+
+`omnigent setup` interactively configures providers and harnesses. Run setup as
+the host user with the service's home and environment. The module does not run setup.
+Server authentication uses a separate `omnigent login` command.
+
+The steps use the default account and home. For custom accounts, substitute the
+configured user, group, and home. Do not use `omnigent host enable` or
+`--background` with the NixOS service.
+
+1. Stop the host before interactive setup:
+
+   ```sh
+   sudo systemctl stop omnigent-host
+   ```
+
+2. Find the executable in `ExecStart` and the `PATH` value in the unit:
+
+   ```sh
+   systemctl cat omnigent-host
+   ```
+
+3. Run setup with the executable and `PATH` from the unit:
+
+   ```sh
+   sudo systemd-run --pty --wait --collect \
+     -p User=omnigent-host -p Group=omnigent-host \
+     -p WorkingDirectory=/var/lib/omnigent-host -p UMask=0077 \
+     -p Environment=HOME=/var/lib/omnigent-host \
+     -p 'Environment=PATH=<PATH from the unit>' \
+     -p EnvironmentFile=/run/secrets/omnigent-host.env \
+     /nix/store/<package>/bin/omnigent setup
+   ```
+
+   Replace both placeholders with the unit's values. Omit `EnvironmentFile` if
+   the service does not use one. If the environment file overrides `HOME` or
+   Omnigent paths, use the same values for setup.
+
+4. If the server requires authentication, repeat the command with `login --server <server-url>` instead of `setup`.
+
+   Replace `<server-url>` with `serverUrl`. The default no-login server does not require this step.
+   Do not print credential files or put passwords in command arguments.
+
+5. Start the host:
+
+   ```sh
+   sudo systemctl start omnigent-host
+   ```
+
 ## Development
 
 The development shell contains Git, nixfmt, and nixd. The shell supports
@@ -164,9 +269,11 @@ nix build .#omnigent
 nix flake check
 ```
 
-`nix flake check` runs package smoke tests, module evaluation tests, and a NixOS
-VM test. The VM test requires KVM. It tests HTTP access, password login,
-permissions, and persistence after a restart. Tests do not cover real agent sessions.
+`nix flake check` runs package smoke tests, module evaluation tests, and NixOS
+VM tests. The VM tests require KVM. Server tests cover HTTP access, password
+login, permissions, and persistence. Host tests cover registration, identity
+persistence, bubblewrap user namespaces, and tmux.
+Tests do not cover live providers or complete agent sessions.
 
 `flake.nix` connects the outputs. Package definitions, modules, and tests are in
 `nix/`. `nix/package.nix` uses Python 3.12 and uv2nix with the upstream lock.
@@ -177,7 +284,3 @@ the Python build includes its files.
 The package excludes optional and development conflict branches from its lock
 view without changing the upstream lock. `flake.lock` pins nixpkgs and the
 Python build tools.
-
-The service uses a read-only system filesystem and blocks access to home directories.
-External agent tools and host daemons need separate configuration. These restrictions
-can prevent local tools and sandbox backends from working.

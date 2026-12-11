@@ -38,7 +38,10 @@ This configuration enables the server without an agent host:
 After you rebuild your system, the service listens on `127.0.0.1:6767`.
 `nixosModules.default` is an alias for `nixosModules.omnigent`.
 
-The service runs as `omnigent` and stores its state in `/var/lib/omnigent`.
+Each enabled module adds its configured Omnigent package to the system PATH.
+Both `omnigent` and `omni` are available for interactive use.
+
+The server runs as `omnigent` and stores its state in `/var/lib/omnigent`.
 The directory contains the SQLite database, configuration, credentials, and artifacts.
 Service logs are available through `journalctl -u omnigent`.
 
@@ -215,48 +218,37 @@ to preserve registration and credentials. Host logs are available through `journ
 the host user with the service's home and environment. The module does not run setup.
 Server authentication uses a separate `omnigent login` command.
 
-The steps use the default account and home. For custom accounts, substitute the
-configured user, group, and home. Do not use `omnigent host enable` or
-`--background` with the NixOS service.
+The host module installs `omnigent-host-setup` and `omnigent-host-login`.
+Both commands use the configured package, user, group, home, PATH, and environment file.
+The login command uses `serverUrl`. Both commands require root and refuse to run
+while the host service is active. Neither command accepts arguments.
 
-1. Stop the host before interactive setup:
+1. Stop the host:
 
    ```sh
    sudo systemctl stop omnigent-host
    ```
 
-2. Find the executable in `ExecStart` and the `PATH` value in the unit:
+2. Configure providers and harnesses:
 
    ```sh
-   systemctl cat omnigent-host
+   sudo omnigent-host-setup
    ```
 
-3. Run setup with the executable and `PATH` from the unit:
+3. If the server requires authentication, log in:
 
    ```sh
-   sudo systemd-run --pty --wait --collect \
-     -p User=omnigent-host -p Group=omnigent-host \
-     -p WorkingDirectory=/var/lib/omnigent-host -p UMask=0077 \
-     -p Environment=HOME=/var/lib/omnigent-host \
-     -p 'Environment=PATH=<PATH from the unit>' \
-     -p EnvironmentFile=/run/secrets/omnigent-host.env \
-     /nix/store/<package>/bin/omnigent setup
+   sudo omnigent-host-login
    ```
 
-   Replace both placeholders with the unit's values. Omit `EnvironmentFile` if
-   the service does not use one. If the environment file overrides `HOME` or
-   Omnigent paths, use the same values for setup.
-
-4. If the server requires authentication, repeat the command with `login --server <server-url>` instead of `setup`.
-
-   Replace `<server-url>` with `serverUrl`. The default no-login server does not require this step.
-   Do not print credential files or put passwords in command arguments.
-
-5. Start the host:
+4. Start the host:
 
    ```sh
    sudo systemctl start omnigent-host
    ```
+
+The helpers leave the host stopped until you start it. Do not use
+`omnigent host enable` or `--background` with the NixOS service.
 
 ## Development
 

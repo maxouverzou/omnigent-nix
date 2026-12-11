@@ -143,6 +143,7 @@ in
         message = "services.omnigent.environmentFile must be an absolute runtime path outside the Nix store.";
       }
     ];
+    environment.systemPackages = [ cfg.package ];
     users.groups = lib.optionalAttrs (cfg.group == defaultUser) {
       ${cfg.group} = { };
     };

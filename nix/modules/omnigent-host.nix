@@ -8,6 +8,50 @@ let
   cfg = config.services.omnigent-host;
   defaultUser = "omnigent-host";
   runtimePath = p: lib.hasPrefix "/" p && !(lib.hasPrefix builtins.storeDir p);
+  service = config.systemd.services.omnigent-host;
+  interactive =
+    action:
+    pkgs.writeShellApplication {
+      name = "omnigent-host-${action}";
+      text = ''
+        if (( EUID != 0 )); then
+          echo 'Run this command with sudo.' >&2
+          exit 1
+        fi
+        if (( $# != 0 )); then
+          echo 'This command does not accept arguments.' >&2
+          exit 1
+        fi
+        state=$(${pkgs.systemd}/bin/systemctl show --property=ActiveState --value omnigent-host.service)
+        case "$state" in
+          inactive|failed) ;;
+          *)
+            echo 'Stop omnigent-host.service before running this command.' >&2
+            exit 1
+            ;;
+        esac
+        exec ${pkgs.systemd}/bin/systemd-run --pty --wait --collect \
+          --unit=omnigent-host-interactive --service-type=exec \
+          ${lib.escapeShellArgs (
+            [
+              "--property=User=${cfg.user}"
+              "--property=Group=${cfg.group}"
+              "--property=WorkingDirectory=${cfg.home}"
+              "--property=UMask=0077"
+            ]
+            ++ lib.mapAttrsToList (name: value: "--property=Environment=${name}=${value}") service.environment
+            ++ lib.optional (cfg.environmentFile != null) "--property=EnvironmentFile=${cfg.environmentFile}"
+            ++ [
+              (lib.getExe cfg.package)
+              action
+            ]
+            ++ lib.optionals (action == "login") [
+              "--server"
+              cfg.serverUrl
+            ]
+          )}
+      '';
+    };
 in
 {
   options.services.omnigent-host = {
@@ -69,6 +113,11 @@ in
         assertion = cfg.environmentFile == null || runtimePath cfg.environmentFile;
         message = "services.omnigent-host.environmentFile must be an absolute runtime path outside the Nix store.";
       }
+    ];
+    environment.systemPackages = [
+      cfg.package
+      (interactive "setup")
+      (interactive "login")
     ];
     users.groups = lib.optionalAttrs (cfg.group == defaultUser) { ${cfg.group} = { }; };
     users.users = lib.optionalAttrs (cfg.user == defaultUser) {

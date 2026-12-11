@@ -29,12 +29,17 @@ let
     };
   };
   svc = enabled.systemd.services.omnigent-host;
+  helperNames = c: map (p: p.meta.mainProgram or p.pname or p.name) c.environment.systemPackages;
 in
 {
   host-evaluation =
     assert !((evaluate { }).systemd.services ? omnigent-host);
     assert enabled.users.users.omnigent-host.home == "/var/lib/omnigent-host";
     assert enabled.users.groups ? omnigent-host;
+    assert builtins.elem enabled.services.omnigent-host.package enabled.environment.systemPackages;
+    assert builtins.elem "omnigent-host-setup" (helperNames enabled);
+    assert builtins.elem "omnigent-host-login" (helperNames enabled);
+    assert !(builtins.elem "omnigent-host-setup" (helperNames (evaluate { })));
     assert custom.services.omnigent-host.home == "/home/alice";
     assert
       (evaluate {
@@ -99,6 +104,68 @@ in
         "${pkgs.emptyDirectory}/secret"
       ];
     pkgs.runCommand "omnigent-host-evaluation" { } "touch $out";
+  host-helpers-vm = pkgs.testers.runNixOSTest {
+    name = "omnigent-host-helpers";
+    globalTimeout = 180;
+    nodes.machine = { ... }: {
+      imports = [ module ];
+      users.users.alice = {
+        isNormalUser = true;
+        group = "users";
+        home = "/home/alice";
+      };
+      services.omnigent-host = {
+        enable = true;
+        user = "alice";
+        group = "users";
+        serverUrl = "https://omnigent.example.test";
+        environmentFile = "/run/host-helper.env";
+        packages = [ (pkgs.writeShellScriptBin "host-extra-tool" "exit 0") ];
+        package = pkgs.writeShellApplication {
+          name = "omnigent";
+          runtimeInputs = [ pkgs.coreutils ];
+          text = ''
+            if [[ $1 == host ]]; then
+              exec sleep infinity
+            fi
+            test "$(id -un)" = alice
+            test "$(id -gn)" = users
+            test "$HOME" = /home/alice
+            test "$PWD" = /home/alice
+            test "$HELPER_FIXTURE" = runtime-value
+            test "$OMNIGENT_CONFIG_HOME" = /home/alice/custom-config
+            test -t 0
+            command -v git tmux bwrap host-extra-tool >/dev/null
+            printf '%s\n' "$@" > "$HOME/$1-result"
+          '';
+        };
+      };
+      systemd.services.omnigent-host.environment.OMNIGENT_CONFIG_HOME = "/home/alice/custom-config";
+      systemd.tmpfiles.rules = [
+        "f /run/host-helper.env 0600 root root - HELPER_FIXTURE=runtime-value"
+      ];
+      environment.systemPackages = [ pkgs.util-linux ];
+      virtualisation.memorySize = 1024;
+    };
+    testScript = ''
+      machine.start()
+      machine.wait_for_unit("omnigent-host.service", timeout=60)
+      machine.fail("omnigent-host-setup")
+      machine.fail("omnigent-host-login")
+      machine.succeed("systemctl stop omnigent-host")
+      machine.fail("su -s /bin/sh alice -c /run/current-system/sw/bin/omnigent-host-setup")
+      machine.fail("omnigent-host-setup unexpected-argument")
+      machine.succeed("script -q -e -c omnigent-host-setup /dev/null")
+      machine.succeed("test $(stat -c %U /home/alice/setup-result) = alice")
+      machine.succeed("grep -x setup /home/alice/setup-result")
+      machine.wait_until_fails("systemctl is-active omnigent-host-interactive.service", timeout=30)
+      machine.succeed("script -q -e -c omnigent-host-login /dev/null")
+      machine.succeed("test $(stat -c %U /home/alice/login-result) = alice")
+      machine.succeed("grep -x -- --server /home/alice/login-result; grep -x https://omnigent.example.test /home/alice/login-result")
+      machine.succeed("test $(stat -c %a /run/host-helper.env) = 600")
+      machine.fail("systemctl is-active omnigent-host")
+    '';
+  };
   host-vm = pkgs.testers.runNixOSTest {
     name = "omnigent-host";
     globalTimeout = 240;

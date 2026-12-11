@@ -1,8 +1,51 @@
 {
   description = "Nix packages and a NixOS module for Omnigent";
 
-  inputs = { };
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    pyproject-nix = {
+      url = "github:pyproject-nix/pyproject.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    uv2nix = {
+      url = "github:pyproject-nix/uv2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+    };
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+    };
+  };
 
-  # Packages and the NixOS module will be added as they are implemented.
-  outputs = { self }: { };
+  outputs =
+    inputs@{ self, nixpkgs, ... }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      forAllSystems = nixpkgs.lib.genAttrs systems;
+    in
+    {
+      packages.x86_64-linux = rec {
+        omnigent = import ./nix/package.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit inputs;
+        };
+        default = omnigent;
+      };
+      checks.x86_64-linux = import ./nix/checks.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        omnigent = self.packages.x86_64-linux.omnigent;
+      };
+      devShells = forAllSystems (system: {
+        default = import ./nix/dev-shell.nix {
+          pkgs = nixpkgs.legacyPackages.${system};
+        };
+      });
+    };
 }

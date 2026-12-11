@@ -38,10 +38,23 @@
         };
         default = omnigent;
       };
-      checks.x86_64-linux = import ./nix/checks.nix {
-        pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        omnigent = self.packages.x86_64-linux.omnigent;
+      nixosModules = rec {
+        omnigent = { pkgs, lib, ... }: {
+          imports = [ ./nix/modules/omnigent.nix ];
+          services.omnigent.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.omnigent;
+        };
+        default = omnigent;
       };
+      checks.x86_64-linux =
+        (import ./nix/checks.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          omnigent = self.packages.x86_64-linux.omnigent;
+        })
+        // (import ./nix/module-checks.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit nixpkgs;
+          module = self.nixosModules.omnigent;
+        });
       devShells = forAllSystems (system: {
         default = import ./nix/dev-shell.nix {
           pkgs = nixpkgs.legacyPackages.${system};

@@ -7,6 +7,129 @@ The server module runs with local SQLite storage. A separate host module runs
 agents and connects to a local or remote server. Optional Python extras, including
 PostgreSQL and cloud providers, are not included.
 
+## Agent bundle helpers
+
+The flake exports `lib.mkAgent`, `lib.mkOsSandbox`, `lib.sandboxPresets`, and
+`lib.egress`, independently of the NixOS modules. `mkAgent` takes `pkgs`, a
+`name`, and an `executor` with a direct `harness` field. It builds a native
+Omnigent directory bundle with `config.yaml` and copied assets:
+
+```nix
+let
+  helpers = inputs.omnigent.lib;
+  agent = helpers.mkAgent {
+    inherit pkgs;
+    name = "repo-helper";
+    executor = { harness = "codex"; model = "your-model"; };
+    sandbox = helpers.mkOsSandbox (helpers.sandboxPresets.linuxBwrap // {
+      cwd = "/workspace";
+      writePaths = [ "/workspace" ];
+      egressRules = helpers.egress.githubApiRead;
+    });
+    files = {
+      "AGENTS.md" = "Repository-specific instructions go here.";
+      "skills/review/SKILL.md" = ./skills/review/SKILL.md;
+    };
+    extraConfig.tool_groups.files = true;
+  };
+in {
+  services.omnigent.agents = [ agent ];
+}
+```
+
+Register generated bundles with `services.omnigent.agents`. `mkAgent` maps
+`executor.harness` to native `executor.type = "omnigent"` and
+`executor.config.harness`; other executor fields pass through. Its `sandbox`
+argument is the complete native `os_env` mapping, so use `mkOsSandbox` explicitly
+to get the caller-process wrapper and validated sandbox policy.
+
+`files` maps bundle-relative paths to literal text or Nix paths/derivations.
+Destination components may contain ASCII letters, digits, `.`, `_`, and `-`.
+Empty components, `.` and `..`, absolute paths, whitespace, and quotes are rejected.
+`config.yaml` and descendants are reserved, and overlapping paths are rejected.
+Assets are copied into the bundle, preserving executable bits; source symlinks
+are dereferenced. Sources must resolve to regular files/directories (not special
+files), and all content becomes public in the Nix store. Use only public source
+assets, never secrets or runtime-only references.
+
+`mkOsSandbox` requires an explicit backend (for example `linux_bwrap`,
+`darwin_seatbelt`, or `none`). Its optional `extraConfig` is scoped to native
+`os_env` fields: `{ some_env_key = ...; sandbox = { some_sandbox_key = ...; }; }`.
+Generated fields cannot be replaced, including `os_env.type`, `sandbox.type`,
+or helper-translated fields. Egress rules, credential proxies, SSH, and TCP
+policy require an enforcing backend; a nonempty credential proxy also requires
+HTTP egress rules. This helper checks common structure and security conflicts,
+not every upstream credential/provider or harness-specific schema. `mkAgent`
+`extraConfig` adds advanced native top-level fields; generated `name`, `executor`,
+and `spec_version` are reserved. Without `sandbox`, raw `os_env` may be supplied
+there. Inline text and paths/derivations are realized into the world-readable
+Nix store; keep runtime secrets in runtime mechanisms.
+
+### Helper arguments
+
+`mkAgent` requires `pkgs`, `name`, and `executor`. Names must match
+`[a-zA-Z0-9_-]+`; upstream reserves `ui`. Its optional arguments are
+`sandbox`, `files` (default `{}`), and `extraConfig` (default `{}`). The model is
+optional. `executor.config` carries harness-specific settings, but cannot
+redefine `harness`. `extraConfig.os_env` conflicts with a supplied `sandbox`.
+The helper does not select a sandbox or grant workspace writes automatically.
+Existing handwritten YAML files and agent-directory paths remain supported.
+
+`mkOsSandbox` returns an ordinary attribute set and does not require `pkgs`.
+Its arguments map to upstream fields as follows:
+
+| Helper arguments | Upstream location |
+| --- | --- |
+| `backend` (required) | `os_env.sandbox.type` |
+| `cwd`, `fork`, `startInScratch` | `os_env.cwd`, `.fork`, `.start_in_scratch` |
+| `readPaths`, `writePaths`, `writeFiles` | `os_env.sandbox.read_paths`, `.write_paths`, `.write_files` |
+| `cwdAllowHidden`, `maskPaths`, `envPassthrough` | Corresponding snake-case fields under `os_env.sandbox` |
+| `cwdHiddenScanMaxEntries`, `cwdHiddenScanOverflow`, `cwdHiddenScanRecursive` | Corresponding snake-case fields under `os_env.sandbox` |
+| `allowNetwork`, `egressRules`, `egressAllowPrivateDestinations` | Corresponding snake-case fields under `os_env.sandbox` |
+| `credentialProxy`, `gitSsh`, `tcpEgress` | Corresponding snake-case fields under `os_env.sandbox` |
+| `extraConfig` | Additional native `os_env` fields, with nested sandbox extras under `sandbox` |
+
+Only explicitly supplied policy fields are generated. Other defaults come from
+Omnigent. Nested credential, SSH, TCP, and structured write-grant entries use
+upstream field names, such as `{ path = "/workspace"; copy_on_write = true; }`.
+The helper does not expand credential references or validate their full schemas.
+
+### Reuse policies across agents
+
+Presets are ordinary Nix values. `sandboxPresets.linuxBwrap` supplies
+`backend = "linux_bwrap"` and `allowNetwork = false`, without filesystem grants.
+`egress.githubApiRead` supplies `[ "GET api.github.com/**" ]`. It does not grant
+Git cloning, POST requests, or access to arbitrary GitHub domains.
+
+Combine rule lists explicitly with `++`. Exact duplicates are removed, but the
+result grants the union of permissions. Attribute-set overrides use normal Nix
+semantics. No separate profile inheritance or merge engine is involved.
+
+For example, define a project wrapper inside the same configuration's `let`:
+
+```nix
+mkProjectAgent = { name, instructions, egressRules ? [] }:
+  helpers.mkAgent {
+    inherit pkgs name;
+    executor.harness = "codex";
+    sandbox = helpers.mkOsSandbox (helpers.sandboxPresets.linuxBwrap // {
+      cwd = "/workspace";
+      writePaths = [ "/workspace" ];
+      inherit egressRules;
+    });
+    files."AGENTS.md" = instructions;
+  };
+
+reviewer = mkProjectAgent {
+  name = "reviewer";
+  instructions = ./reviewer.md;
+  egressRules = helpers.egress.githubApiRead ++ [ "GET docs.example.com/**" ];
+};
+```
+
+Use `services.omnigent.agents = [ reviewer ];` to register the generated bundle.
+The execution host must provide the selected sandbox backend and harness.
+
 ## Run without NixOS
 
 The package runs directly through the flake:

@@ -51,8 +51,10 @@
         };
         default = omnigent;
       };
+      lib = import ./nix/agent.nix { lib = nixpkgs.lib; };
       checks.x86_64-linux =
-        (import ./nix/checks.nix {
+        (import ./nix/agent-checks.nix { pkgs = nixpkgs.legacyPackages.x86_64-linux; lib = nixpkgs.lib; })
+        // (import ./nix/checks.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
           omnigent = self.packages.x86_64-linux.omnigent;
         })

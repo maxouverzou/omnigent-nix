@@ -28,11 +28,43 @@ let
       home = "/home/alice";
     };
   };
+  harnessStub = name: pkgs.writeShellScriptBin name "exit 0";
+  piStub = harnessStub "pi";
+  codexStub = harnessStub "codex";
+  claudeStub = harnessStub "claude";
+  additionalStub = pkgs.writeShellScriptBin "pi" "exit 1";
+  withHarnesses = evaluate {
+    services.omnigent-host = {
+      enable = true;
+      setup.harnesses = {
+        pi = { enable = true; package = piStub; };
+        codex = { enable = true; package = codexStub; };
+        claude-code = { enable = true; package = claudeStub; };
+      };
+      packages = [ additionalStub ];
+    };
+  };
+  harnessService = withHarnesses.systemd.services.omnigent-host;
   svc = enabled.systemd.services.omnigent-host;
   helperNames = c: map (p: p.meta.mainProgram or p.pname or p.name) c.environment.systemPackages;
+  harnessReconciliationTests = pkgs.runCommand "omnigent-harness-reconciliation-tests" {
+    nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+  } ''
+    cp ${./test-reconcile-harness-providers.py} test-reconcile-harness-providers.py
+    cp ${./reconcile-harness-providers.py} reconcile-harness-providers.py
+    python test-reconcile-harness-providers.py
+    touch $out
+  '';
 in
 {
+  harness-reconciliation-tests = harnessReconciliationTests;
   host-evaluation =
+    assert builtins.all (p: builtins.elem p harnessService.path) [ piStub codexStub claudeStub pkgs.nodejs ];
+    assert pkgs.lib.lists.findFirstIndex (p: p == piStub) (-1) harnessService.path
+      < pkgs.lib.lists.findFirstIndex (p: p == additionalStub) (-1) harnessService.path;
+    assert harnessService.serviceConfig.User == "omnigent-host";
+    assert harnessService.serviceConfig.ExecStartPre != "";
+    assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext "${piStub}/bin") harnessService.environment.PATH;
     assert !((evaluate { }).systemd.services ? omnigent-host);
     assert enabled.users.users.omnigent-host.home == "/var/lib/omnigent-host";
     assert enabled.users.groups ? omnigent-host;

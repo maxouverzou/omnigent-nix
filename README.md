@@ -130,6 +130,33 @@ reviewer = mkProjectAgent {
 Use `services.omnigent.agents = [ reviewer ];` to register the generated bundle.
 The execution host must provide the selected sandbox backend and harness.
 
+### Host CLI harnesses
+
+The host can install native-auth CLI harnesses with `services.omnigent-host.setup.harnesses`:
+
+```nix
+services.omnigent-host.setup.harnesses = {
+  pi.enable = true;
+  codex.enable = true;
+  claude-code.enable = true;
+  # Override a package when needed:
+  # codex.package = pkgs.codex;
+};
+```
+
+Enabled CLIs are added ahead of `services.omnigent-host.packages` in the host
+PATH; Pi also adds Node.js. Before startup, the service reconciles provider
+definitions in the account's mutable `$OMNIGENT_CONFIG_HOME/config.yaml`
+(default `~/.omnigent/config.yaml`), preserving unrelated settings and
+credentials. Existing vendor authentication is used: enabling a CLI does not
+automatically log in, and `omnigent-host-login` authenticates to the Omnigent
+server, not the vendor CLI. Claude Code's package is unfree in nixpkgs; enable
+`nixpkgs.config.allowUnfree = true` (or an appropriate unfree predicate) to use
+it. Reconciliation overwrites managed provider entries and clears competing
+default assignments, retaining other provider settings and credentials.
+Disabling an option removes its managed provider but does not restore previous
+defaults or blacklist ambient binaries. `harness.default` is not changed.
+
 ## Run without NixOS
 
 The package runs directly through the flake:

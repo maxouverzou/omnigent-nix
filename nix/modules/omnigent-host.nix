@@ -9,6 +9,22 @@ let
   defaultUser = "omnigent-host";
   runtimePath = p: lib.hasPrefix "/" p && !(lib.hasPrefix builtins.storeDir p);
   service = config.systemd.services.omnigent-host;
+  harnessNames = [ "pi" "codex" "claude-code" ];
+  enabledHarnesses = lib.filter (name: cfg.setup.harnesses.${name}.enable) harnessNames;
+  harnessPackages = lib.concatMap (name:
+    let harness = cfg.setup.harnesses.${name};
+    in lib.optional harness.enable harness.package
+  ) harnessNames;
+  reconcileProviders = pkgs.writeShellApplication {
+    name = "omnigent-reconcile-harness-providers";
+    runtimeInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+    text = ''
+      export OMNIGENT_ENABLED_HARNESSES='${builtins.toJSON (lib.concatMap (name:
+        lib.optional cfg.setup.harnesses.${name}.enable ({ pi = "pi"; codex = "codex"; claude-code = "claude"; }.${name})
+      ) harnessNames)}'
+      exec python ${../reconcile-harness-providers.py}
+    '';
+  };
   interactive =
     action:
     pkgs.writeShellApplication {
@@ -86,6 +102,24 @@ in
       default = [ ];
       description = "Additional harness CLIs and tools for the host PATH.";
     };
+    setup.harnesses = lib.mkOption {
+      default = { };
+      description = "Native-auth CLI harnesses installed for the host.";
+      type = lib.types.submodule {
+        options = lib.genAttrs harnessNames (name: lib.mkOption {
+          default = { };
+          type = lib.types.submodule {
+            options = {
+              enable = lib.mkEnableOption "${name} harness";
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = { pi = pkgs.pi-coding-agent; codex = pkgs.codex; claude-code = pkgs.claude-code; }.${name};
+              };
+            };
+          };
+        });
+      };
+    };
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -133,7 +167,7 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      path = [
+      path = lib.optional cfg.setup.harnesses.pi.enable pkgs.nodejs ++ harnessPackages ++ [
         cfg.package
         pkgs.git
         pkgs.tmux
@@ -141,7 +175,9 @@ in
       ]
       ++ cfg.packages;
       environment.HOME = cfg.home;
+      environment.OMNIGENT_ENABLED_HARNESSES = "[]";
       serviceConfig = {
+        ExecStartPre = lib.getExe reconcileProviders;
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;

@@ -183,11 +183,61 @@ All options are under `services.omnigent`:
 | `port` | `6767` | Set the TCP port. |
 | `openFirewall` | `false` | Open the TCP port in the firewall. |
 | `basePath` | `null` | Set a URL prefix, such as `"/omnigent"`. |
-| `executionTimeout` | `7200` | Limit agent execution to this many seconds. Must be positive. |
 | `agents` | `[]` | Register agent files or directories at startup. |
-| `settings` | `{}` | Generate the upstream YAML configuration. |
+| `settings` | Typed settings below | Generate selected upstream YAML fields. Unset values are omitted, so Omnigent keeps its own defaults, including its 7200-second execution timeout. |
+| `extraSettings` | `{}` | Add raw upstream YAML fields. Values are world-readable in the Nix store. |
 | `environmentFile` | `null` | Read environment variables from a runtime file. |
 | `adminPasswordFile` | `null` | Read the initial admin password from a runtime file. |
+
+The typed settings use camelCase names and generate these server-file fields:
+
+| Setting | Type | YAML field |
+| --- | --- | --- |
+| `settings.executionTimeout` | Positive integer seconds | `execution_timeout` |
+| `settings.defaultAgentName` | String | `default_agent_name` |
+| `settings.restrictToAgentNames` | List of strings | `restrict_to_agent_names` |
+| `settings.admins` | List of strings | `admins` |
+| `settings.allowedDomains` | List of strings | `allowed_domains` |
+| `settings.telemetry` | Boolean | `telemetry` |
+
+Each defaults to `null`, which omits the YAML key. Explicit `false` and empty
+lists remain in the file. Picker restrictions are not an access-control policy,
+and administrator/domain lists do not enable authentication by themselves.
+
+For example:
+
+```nix
+services.omnigent = {
+  settings = {
+    executionTimeout = 3600;
+    telemetry = false;
+    allowedDomains = [ "example.test" ];
+  };
+  extraSettings = {
+    branding.server_name = "Example";
+    llm.model = "your-model";
+  };
+};
+```
+
+`extraSettings` recursively overrides generated typed fields without warnings.
+Lists and scalars replace rather than concatenate. Raw values can override typed
+values, including with YAML `null`, and intentionally bypass typed validation.
+For example, `extraSettings.execution_timeout = 1800;` overrides
+`settings.executionTimeout = 3600;` in the generated file.
+
+This is a deliberate clean break. Move old raw `settings` fields to
+`extraSettings`. Replace the old top-level `executionTimeout = 3600;` with
+`settings.executionTimeout = 3600;`. The service always supplies `--config` but
+no longer passes `--execution-timeout`.
+
+The keys `host`, `port`, `base_path`, and `agents` are rejected in `extraSettings`
+because this server entrypoint does not consume them from the file. Use the
+top-level `host`, `port`, `basePath`, and `agents` options instead. Other upstream
+sections remain available through `extraSettings`. SQLite remains the supported
+storage configuration; raw storage overrides do not add database dependencies.
+Do not put secrets in either settings option: the generated file is public in
+the Nix store.
 
 The module creates the default user and group. Custom users and groups must
 exist before the service starts. The module does not change custom account definitions.

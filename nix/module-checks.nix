@@ -23,10 +23,17 @@ let
     host = "0.0.0.0";
     port = 7777;
     openFirewall = true;
-    settings.server.name = "test";
+    settings = {
+      executionTimeout = 123;
+      defaultAgentName = "default";
+      restrictToAgentNames = [ "a" ];
+      admins = [ "admin@example.test" ];
+      allowedDomains = [ "example.test" ];
+      telemetry = false;
+    };
+    extraSettings.server.name = "test";
     dataDir = "/srv/omnigent-test";
     basePath = "/omni";
-    executionTimeout = 123;
     agents = [
       "/etc/agents/a.yaml"
       "/etc/agents/b.yaml"
@@ -51,13 +58,84 @@ let
     environmentFile = "${pkgs.emptyDirectory}/secret.env";
   };
   svc = enabled.systemd.services.omnigent;
+  serverCase = settings: evaluate ({ enable = true; } // settings);
+  defaults = serverCase { };
+  explicitEmpty = serverCase {
+    settings = {
+      admins = [ ];
+      allowedDomains = [ ];
+      restrictToAgentNames = [ ];
+      telemetry = false;
+    };
+  };
+  configured = serverCase {
+    host = "0.0.0.0";
+    port = 7777;
+    basePath = "/omni";
+    agents = [
+      "/etc/agents/a.yaml"
+      "/etc/agents/b.yaml"
+    ];
+    settings = {
+      executionTimeout = 123;
+      defaultAgentName = "default";
+      restrictToAgentNames = [ ];
+      admins = [ "admin@example.test" ];
+      allowedDomains = [ "example.test" ];
+      telemetry = false;
+    };
+    extraSettings = {
+      execution_timeout = 456;
+      restrict_to_agent_names = [ "raw" ];
+      llm = {
+        model = "fixture";
+        nested = {
+          enabled = true;
+        };
+      };
+      branding = {
+        title = "Fixture";
+      };
+      unknown_field = [
+        1
+        2
+      ];
+      telemetry = null;
+    };
+  };
+  yamlPath =
+    config:
+    let
+      command = config.systemd.services.omnigent.serviceConfig.ExecStart;
+      path = builtins.elemAt (builtins.match ".*--config ([^ ]+).*" command) 0;
+    in
+    # Regex captures lose derivation context; retain the generated file dependency.
+    builtins.appendContext path (builtins.getContext command);
+  forceConfig =
+    config:
+    builtins.deepSeq config.services.omnigent.settings (
+      builtins.deepSeq config.systemd.services.omnigent.serviceConfig.ExecStart true
+    );
+  rejected = settings: !(builtins.tryEval (forceConfig (serverCase settings))).success;
+  assertionCase = key: (serverCase { extraSettings.${key} = "ineffective"; }).assertions;
 in
+
 {
   module-evaluation =
     assert !(disabled.systemd.services ? omnigent);
     assert !(builtins.all (a: a.assertion) invalid.assertions);
-    assert custom.services.omnigent.settings.server.name == "test";
-    assert enabled.services.omnigent.executionTimeout == 7200;
+    assert custom.services.omnigent.extraSettings.server.name == "test";
+    assert enabled.services.omnigent.settings.executionTimeout == null;
+    assert enabled.services.omnigent.extraSettings == { };
+    assert
+      custom.services.omnigent.settings == {
+        executionTimeout = 123;
+        defaultAgentName = "default";
+        restrictToAgentNames = [ "a" ];
+        admins = [ "admin@example.test" ];
+        allowedDomains = [ "example.test" ];
+        telemetry = false;
+      };
     assert enabled.services.omnigent.agents == [ ];
     assert enabled.services.omnigent.basePath == null;
     assert svc.serviceConfig.LoadCredential == [ ];
@@ -82,8 +160,9 @@ in
     assert !(customGroup.users.groups ? omnigent);
     assert svc.serviceConfig.WorkingDirectory == "/var/lib/omnigent";
     assert custom.systemd.services.omnigent.environment.HOME == "/srv/omnigent-test";
-    assert pkgs.lib.hasInfix "--execution-timeout 123"
-      custom.systemd.services.omnigent.serviceConfig.ExecStart;
+    assert
+      !(pkgs.lib.hasInfix "--execution-timeout" custom.systemd.services.omnigent.serviceConfig.ExecStart);
+    assert pkgs.lib.hasInfix "--config" custom.systemd.services.omnigent.serviceConfig.ExecStart;
     assert pkgs.lib.hasInfix "--base-path /omni"
       custom.systemd.services.omnigent.serviceConfig.ExecStart;
     assert builtins.all
@@ -137,6 +216,86 @@ in
     assert builtins.elem 7777 custom.networking.firewall.allowedTCPPorts;
     assert pkgs.lib.hasInfix "7777" custom.systemd.services.omnigent.serviceConfig.ExecStart;
     pkgs.runCommand "omnigent-module-evaluation" { } "touch $out";
+
+  server-settings =
+    let
+      py = pkgs.python3.withPackages (p: [ p.pyyaml ]);
+      check = pkgs.runCommand "omnigent-server-settings" { nativeBuildInputs = [ py ]; } ''
+        python - ${
+          pkgs.lib.escapeShellArgs [
+            (yamlPath defaults)
+            (yamlPath configured)
+            (yamlPath custom)
+            (yamlPath explicitEmpty)
+            (builtins.toString configured.systemd.services.omnigent.serviceConfig.ExecStart)
+            (builtins.toString defaults.systemd.services.omnigent.serviceConfig.ExecStart)
+            (builtins.toString
+              (serverCase { adminPasswordFile = "/run/password"; })
+              .systemd.services.omnigent.serviceConfig.ExecStart
+            )
+          ]
+        } <<'PY'
+        import pathlib, shlex, sys, yaml
+        default_path, overridden_path, typed_path, empty_path, custom_cmd, default_cmd, credential_cmd = sys.argv[1:]
+        defaults = yaml.safe_load(pathlib.Path(default_path).read_text())
+        overridden = yaml.safe_load(pathlib.Path(overridden_path).read_text())
+        typed = yaml.safe_load(pathlib.Path(typed_path).read_text())
+        explicit_empty = yaml.safe_load(pathlib.Path(empty_path).read_text())
+        assert defaults == {}, defaults
+        assert typed == {"execution_timeout": 123, "default_agent_name": "default", "restrict_to_agent_names": ["a"], "admins": ["admin@example.test"], "allowed_domains": ["example.test"], "telemetry": False, "server": {"name": "test"}}, typed
+        assert explicit_empty == {"admins": [], "allowed_domains": [], "restrict_to_agent_names": [], "telemetry": False}, explicit_empty
+        assert overridden == {"execution_timeout": 456, "default_agent_name": "default", "restrict_to_agent_names": ["raw"], "admins": ["admin@example.test"], "allowed_domains": ["example.test"], "telemetry": None, "llm": {"model": "fixture", "nested": {"enabled": True}}, "branding": {"title": "Fixture"}, "unknown_field": [1, 2]}, overridden
+        for cmd in (custom_cmd, default_cmd):
+            args = shlex.split(cmd)
+            assert "--config" in args and "--execution-timeout" not in args, args
+        assert custom_cmd and "--host 0.0.0.0" in custom_cmd and "--port 7777" in custom_cmd
+        assert custom_cmd.count("--agent") == 2 and "--base-path /omni" in custom_cmd
+        assert all(name not in overridden for name in ("executionTimeout", "defaultAgentName", "restrictToAgentNames", "allowedDomains"))
+        script_path = shlex.split(credential_cmd)[0]
+        script = pathlib.Path(script_path).read_text()
+        assert "--config" in script and "--execution-timeout" not in script
+        print("validated default/custom YAML, merge replacements, CLI, and credential launcher")
+        PY
+        touch $out
+      '';
+    in
+    assert (rejected {
+      settings.execution_timeout = 123;
+    });
+    assert (rejected {
+      executionTimeout = 123;
+    });
+    assert (rejected {
+      settings.executionTimeout = 0;
+    });
+    assert (rejected {
+      settings.executionTimeout = -1;
+    });
+    assert (rejected {
+      settings.telemetry = "false";
+    });
+    assert (rejected {
+      settings.admins = "admin";
+    });
+    assert (rejected {
+      settings.defaultAgentName = [ "x" ];
+    });
+    assert builtins.all
+      (
+        key:
+        let
+          as = assertionCase key;
+        in
+        !(builtins.all (a: a.assertion) as)
+        && builtins.any (a: builtins.match ".*extraSettings.*cannot set.*" a.message != null) as
+      )
+      [
+        "host"
+        "port"
+        "base_path"
+        "agents"
+      ];
+    check;
 
   module-vm = pkgs.testers.runNixOSTest {
     name = "omnigent-server";

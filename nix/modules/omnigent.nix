@@ -8,7 +8,24 @@ let
   cfg = config.services.omnigent;
   defaultUser = "omnigent";
   yaml = pkgs.formats.yaml { };
-  configFile = yaml.generate "omnigent.yaml" cfg.settings;
+  typedSettings = {
+    execution_timeout = cfg.settings.executionTimeout;
+    default_agent_name = cfg.settings.defaultAgentName;
+    restrict_to_agent_names = cfg.settings.restrictToAgentNames;
+    admins = cfg.settings.admins;
+    allowed_domains = cfg.settings.allowedDomains;
+    telemetry = cfg.settings.telemetry;
+  };
+  generatedSettings = lib.filterAttrs (_: value: value != null) typedSettings;
+  configFile = yaml.generate "omnigent.yaml" (
+    lib.recursiveUpdate generatedSettings cfg.extraSettings
+  );
+  ineffectiveExtraKeys = builtins.filter (key: builtins.hasAttr key cfg.extraSettings) [
+    "host"
+    "port"
+    "base_path"
+    "agents"
+  ];
   runtimePath = p: lib.hasPrefix "/" p && !(lib.hasPrefix builtins.storeDir p);
   command = lib.escapeShellArgs (
     [
@@ -21,8 +38,6 @@ let
       "--config"
       configFile
       "--no-open"
-      "--execution-timeout"
-      (toString cfg.executionTimeout)
     ]
     ++ lib.optionals (cfg.basePath != null) [
       "--base-path"
@@ -79,11 +94,6 @@ in
       default = null;
       description = "Optional public URL prefix passed as --base-path.";
     };
-    executionTimeout = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 7200;
-      description = "Maximum agent execution duration in seconds.";
-    };
     agents = lib.mkOption {
       type = lib.types.listOf (lib.types.either lib.types.path lib.types.str);
       default = [ ];
@@ -110,9 +120,47 @@ in
       description = "Open the server TCP port. Does not change the bind address or configure authentication/TLS.";
     };
     settings = lib.mkOption {
+      default = { };
+      description = "Typed server-file settings. Null values are omitted so upstream defaults apply. All generated values are world-readable in the Nix store; never include secrets. Raw extraSettings values override these fields.";
+      type = lib.types.submodule {
+        options = {
+          executionTimeout = lib.mkOption {
+            type = lib.types.nullOr lib.types.ints.positive;
+            default = null;
+            description = "Maximum agent execution duration in seconds, written as execution_timeout. Null leaves the Omnigent default unchanged.";
+          };
+          defaultAgentName = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Initial agent selected by the New Chat picker, written as default_agent_name.";
+          };
+          restrictToAgentNames = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf lib.types.str);
+            default = null;
+            description = "Agent names offered by the New Chat picker, written as restrict_to_agent_names. This curates the picker, not access permissions. An empty list leaves the picker unrestricted.";
+          };
+          admins = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf lib.types.str);
+            default = null;
+            description = "Administrator identities written to the server file. Does not enable authentication or provision account passwords.";
+          };
+          allowedDomains = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf lib.types.str);
+            default = null;
+            description = "Allowed identity domains for OIDC, written as allowed_domains. Authentication configuration remains separate.";
+          };
+          telemetry = lib.mkOption {
+            type = lib.types.nullOr lib.types.bool;
+            default = null;
+            description = "Server telemetry preference. False disables telemetry initialization; true does not override environment-based disable controls. Null omits the field.";
+          };
+        };
+      };
+    };
+    extraSettings = lib.mkOption {
       type = yaml.type;
       default = { };
-      description = "Upstream YAML configuration. WARNING: all values are world-readable in the Nix store. Never put passwords, API keys or other secrets here; use environmentFile instead.";
+      description = "Raw upstream server-file settings recursively merged over typed settings. Scalars and lists replace generated values without warnings; explicit null values remain YAML null. Values are world-readable in the Nix store; never put secrets here. Known CLI-only keys host, port, base_path and agents are rejected; use the corresponding top-level options.";
     };
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -124,6 +172,10 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = ineffectiveExtraKeys == [ ];
+        message = "services.omnigent.extraSettings cannot set ${lib.concatStringsSep ", " ineffectiveExtraKeys}; use services.omnigent.host, port, basePath, or agents instead.";
+      }
       {
         assertion = cfg.adminPasswordFile == null || runtimePath cfg.adminPasswordFile;
         message = "services.omnigent.adminPasswordFile must be an absolute runtime path outside the Nix store.";

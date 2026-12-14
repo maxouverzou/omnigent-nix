@@ -181,7 +181,10 @@ This configuration enables the server without an agent host:
 {
   imports = [ inputs.omnigent.nixosModules.omnigent ];
 
-  services.omnigent.enable = true;
+  services.omnigent = {
+    enable = true;
+    adminPasswordFile = "/run/secrets/omnigent-admin-password";
+  };
 }
 ```
 
@@ -213,8 +216,10 @@ All options are under `services.omnigent`:
 | `agents` | `[]` | Register agent files or directories at startup. |
 | `settings` | Typed settings below | Generate selected upstream YAML fields. Unset values are omitted, so Omnigent keeps its own defaults, including its 7200-second execution timeout. |
 | `extraSettings` | `{}` | Add raw upstream YAML fields. Values are world-readable in the Nix store. |
-| `environmentFile` | `null` | Read environment variables from a runtime file. |
-| `adminPasswordFile` | `null` | Read the initial admin password from a runtime file. |
+| `adminPasswordFile` | `null` | Required runtime secret unless `noAuth` is enabled. |
+| `adminUsername` | `"admin"` | Initial administrator username. |
+| `baseUrl` | `null` | Public accounts URL; required for wildcard binds. |
+| `noAuth` | `false` | Explicit unsafe no-auth opt-in. |
 
 The typed settings use camelCase names and generate these server-file fields:
 
@@ -253,6 +258,10 @@ values, including with YAML `null`, and intentionally bypass typed validation.
 For example, `extraSettings.execution_timeout = 1800;` overrides
 `settings.executionTimeout = 3600;` in the generated file.
 
+Migration: accounts authentication is now the default. Configure `adminPasswordFile`, even for an existing account database. Existing accounts and passwords remain unchanged.
+Remove the server and host `environmentFile` options. These options no longer exist, including for provider API keys.
+For an isolated deployment without authentication, explicitly set `noAuth = true`.
+
 This is a deliberate clean break. Move old raw `settings` fields to
 `extraSettings`. Replace the old top-level `executionTimeout = 3600;` with
 `settings.executionTimeout = 3600;`. The service always supplies `--config` but
@@ -288,44 +297,29 @@ does not delete the directory. Changing `dataDir` does not migrate existing data
 
 ### Network access and authentication
 
-Caution: Configure and test authentication before you expose the server,
-including through a reverse proxy. Loopback access defaults to no-login mode,
-and other local users can reach the server.
+Accounts authentication is enabled on every bind address, including loopback. Configure `adminPasswordFile` before the first start to create the administrator without an interactive setup form.
+Caution: With `noAuth = true`, anyone who can reach the server can use it. Use this mode only for isolated deployments.
+`openFirewall` only opens the port. The module does not configure TLS.
 
-A non-loopback bind address defaults to upstream accounts mode unless environment
-variables override that behavior. `openFirewall` only opens the port. It does
-not change the bind address or configure authentication. The module does not configure TLS.
+Set `baseUrl` to the browser-facing HTTP(S) URL. Accounts mode requires this option for wildcard binds (`0.0.0.0` or `::`).
+Otherwise, `null` uses upstream's default, `http://<host>:<port>`.
+The URL controls generated authentication links and cookie security, not the host connection address.
+For example, browsers can use `http://omnigent.local:6767` while the host uses `http://127.0.0.1:6767` without mDNS lookups.
+HTTP sends passwords and tokens without transport encryption. Use HTTPS on networks you do not trust, and match `baseUrl` to the browser-facing scheme.
 
-For accounts mode on localhost, set `OMNIGENT_AUTH_ENABLED=1` in `environmentFile`.
-Treat initial sign-in URLs and service logs as sensitive.
+### Secrets and initial administrator
 
-### Secrets and the initial admin password
+Do not put secrets in Nix expressions or the store. systemd loads `adminPasswordFile` as a credential from a runtime path outside the store.
+The password file must contain a nonempty UTF-8 password. The service removes trailing LF bytes and preserves spaces and CR bytes.
 
-Caution: Do not put secrets in `settings` or generate secret files with Nix.
-The Nix store is world-readable.
-
-`environmentFile` uses systemd EnvironmentFile syntax. The file must exist at
-service startup. Use an absolute string path outside the Nix store, such as
-`"/run/secrets/omnigent.env"`. Keep the file root-owned with mode `0600`.
-The module does not enforce permissions on external files.
-
-`adminPasswordFile` accepts the same kind of runtime path. systemd loads the file
-as a credential, so the service user does not need access to the original file.
-The launcher exports the password at runtime, without command tracing or a password argument.
-The password overrides `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` from `environmentFile`.
-
-The password only creates the first admin account. It does not enable authentication.
-Changing the file does not reset an existing password. Use the application to
-change passwords after the first account exists.
-
-Use a nonempty UTF-8 password, preferably one line with 8 to 1024 characters.
-The launcher removes trailing LF bytes. It preserves spaces, CR bytes, and embedded newlines.
+The secret creates the first admin only. If any password account already exists, upstream ignores the bootstrap credentials.
+Changing the secret or `adminUsername` never resets or renames an existing account.
+The initial username defaults to `admin`. After a password change in the application, update the host's password secret to match.
 
 ### sops-nix example
 
 This example assumes that sops-nix is imported and that its decryption keys are configured.
-The encrypted document contains `omnigent-admin-password` and `omnigent-environment`.
-The environment secret contains `OMNIGENT_AUTH_ENABLED=1` in systemd EnvironmentFile syntax.
+The encrypted document contains `omnigent-admin-password`.
 
 ```nix
 { config, inputs, ... }:
@@ -338,23 +332,14 @@ The environment secret contains `OMNIGENT_AUTH_ENABLED=1` in systemd Environment
     mode = "0600";
     restartUnits = [ "omnigent.service" ];
   };
-  sops.secrets.omnigent-environment = {
-    sopsFile = ./secrets.yaml;
-    owner = "root";
-    mode = "0600";
-    restartUnits = [ "omnigent.service" ];
-  };
-
   services.omnigent = {
     enable = true;
     adminPasswordFile = config.sops.secrets.omnigent-admin-password.path;
-    environmentFile = config.sops.secrets.omnigent-environment.path;
   };
 }
 ```
 
-The service reads both secrets at startup. A restart reloads the files but does
-not reset an existing admin password. The module does not require sops-nix.
+A restart reloads the secret but does not reset an existing password. The module does not require sops-nix.
 
 ## NixOS agent host
 
@@ -368,15 +353,31 @@ Keep the host account and state separate from the server.
 This configuration runs a server and host on the same machine:
 
 ```nix
-{ inputs, ... }:
+{ config, inputs, ... }:
 {
   imports = [
     inputs.omnigent.nixosModules.omnigent
     inputs.omnigent.nixosModules.omnigent-host
   ];
 
-  services.omnigent.enable = true;
-  services.omnigent-host.enable = true;
+  sops.secrets.omnigent-admin-password = {
+    sopsFile = ./secrets.yaml;
+    owner = "root";
+    mode = "0600";
+    restartUnits = [ "omnigent.service" "omnigent-host.service" ];
+  };
+  services.omnigent = {
+    enable = true;
+    adminPasswordFile = config.sops.secrets.omnigent-admin-password.path;
+    host = "0.0.0.0";
+    baseUrl = "http://omnigent.local:6767";
+  };
+  services.omnigent-host = {
+    enable = true;
+    serverUrl = "http://127.0.0.1:6767";
+    username = "admin";
+    passwordFile = config.sops.secrets.omnigent-admin-password.path;
+  };
 }
 ```
 
@@ -396,8 +397,9 @@ All options are under `services.omnigent-host`:
 | `group` | `"omnigent-host"` | Select the service group. |
 | `home` | `"/var/lib/omnigent-host"` for the default user | Set the home directory. Custom users default to their account's home. |
 | `serverUrl` | `"http://127.0.0.1:6767"` | Select the server explicitly. |
+| `username` | `"admin"` | Accounts username for unattended login. |
+| `passwordFile` | `null` | Runtime secret enabling unattended startup login. |
 | `packages` | `[]` | Add tools to PATH alongside Git, tmux, and bubblewrap. |
-| `environmentFile` | `null` | Read runtime environment variables, including provider secrets. |
 
 The module creates the default user and group. Custom users and groups must
 exist before the service starts. For a custom user, `home` defaults to
@@ -408,9 +410,16 @@ Git, tmux, and bubblewrap are on the service's PATH. Add agent CLIs and project
 tools through `packages`. The host permits access to the account's projects and
 home directory. It also permits the user namespaces that bubblewrap requires.
 
-The host stores identity and configuration in `$HOME/.omnigent/config.yaml` and
-server login tokens in `$HOME/.omnigent/auth_tokens.json`. Back up `$HOME/.omnigent`
-to preserve registration and credentials. Host logs are available through `journalctl -u omnigent-host`.
+The host stores identity and configuration in `$HOME/.omnigent/config.yaml` and tokens in `$HOME/.omnigent/auth_tokens.json`.
+Back up this directory to preserve the host identity. Host logs are available through `journalctl -u omnigent-host`.
+
+Configure `passwordFile` for unattended startup login as the configured administrator. systemd delivers the password as a credential, separate from the saved tokens.
+Startup verifies saved credentials, attempts refresh when needed, and falls back to password login. Failed startup attempts use bounded retries and the normal systemd restart policy.
+With `passwordFile = null`, login remains manual or the server must use no-auth mode.
+
+Upstream refreshes tokens during host reconnects. Refresh grants expire after 30 days by default.
+After grant expiration or a password reset, restart `omnigent-host` to trigger password login.
+The host does not continuously retry password login. Its secret must match the actual account password, and the host acts with administrator privileges.
 
 ### Configure credentials
 
@@ -419,7 +428,7 @@ the host user with the service's home and environment. The module does not run s
 Server authentication uses a separate `omnigent login` command.
 
 The host module installs `omnigent-host-setup` and `omnigent-host-login`.
-Both commands use the configured package, user, group, home, PATH, and environment file.
+Both commands use the configured package, user, group, home, and PATH.
 The login command uses `serverUrl`. Both commands require root and refuse to run
 while the host service is active. Neither command accepts arguments.
 
@@ -435,7 +444,7 @@ while the host service is active. Neither command accepts arguments.
    sudo omnigent-host-setup
    ```
 
-3. If the server requires authentication, log in:
+3. If authentication is required and `passwordFile` is unset, log in:
 
    ```sh
    sudo omnigent-host-login

@@ -7,6 +7,7 @@
 let
   cfg = config.services.omnigent;
   defaultUser = "omnigent";
+  authValidation = import ../auth-validation.nix { inherit lib; };
   yaml = pkgs.formats.yaml { };
   typedSettings = {
     execution_timeout = cfg.settings.executionTimeout;
@@ -55,6 +56,11 @@ let
     OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD="$(cat "$CREDENTIALS_DIRECTORY/admin-password")"
     test -n "$OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD" || { echo 'Empty admin password credential' >&2; exit 1; }
     export OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD
+    export OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME=${lib.escapeShellArg cfg.adminUsername}
+    export OMNIGENT_AUTH_PROVIDER=accounts
+    ${lib.optionalString (
+      cfg.baseUrl != null
+    ) "export OMNIGENT_ACCOUNTS_BASE_URL=${lib.escapeShellArg cfg.baseUrl}"}
     exec ${command}
   '';
 in
@@ -102,12 +108,12 @@ in
     adminPasswordFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Absolute runtime secret file outside the store. Loaded via systemd credentials; overrides the environmentFile bootstrap password. Trailing LF bytes are stripped. First-admin bootstrap only, not rotation; does not enable authentication.";
+      description = "Required runtime secret for first-admin bootstrap, loaded via systemd credentials. Never resets an existing account.";
     };
     host = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
-      description = "Bind address. Loopback uses upstream single-user, no-login defaults; configure authentication before proxying or exposing it.";
+      description = "Bind address. Accounts authentication is enabled by default.";
     };
     port = lib.mkOption {
       type = lib.types.port;
@@ -162,11 +168,20 @@ in
       default = { };
       description = "Raw upstream server-file settings recursively merged over typed settings. Scalars and lists replace generated values without warnings; explicit null values remain YAML null. Values are world-readable in the Nix store; never put secrets here. Known CLI-only keys host, port, base_path and agents are rejected; use the corresponding top-level options.";
     };
-    environmentFile = lib.mkOption {
+    noAuth = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Explicitly disable accounts authentication. Unsafe; opt in only for isolated development.";
+    };
+    adminUsername = lib.mkOption {
+      type = lib.types.str;
+      default = "admin";
+      description = "Username used only when creating the initial administrator account.";
+    };
+    baseUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      example = "/run/secrets/omnigent.env";
-      description = "Absolute runtime systemd EnvironmentFile for secrets. Provision separately, root-owned mode 0600; it is not read at evaluation or copied into the store. Do not use a Nix path literal or store path. Variables may override service environment defaults.";
+      description = "Public browser-facing accounts URL, independent of bind address and host serverUrl.";
     };
   };
 
@@ -177,22 +192,32 @@ in
         message = "services.omnigent.extraSettings cannot set ${lib.concatStringsSep ", " ineffectiveExtraKeys}; use services.omnigent.host, port, basePath, or agents instead.";
       }
       {
-        assertion = cfg.adminPasswordFile == null || runtimePath cfg.adminPasswordFile;
-        message = "services.omnigent.adminPasswordFile must be an absolute runtime path outside the Nix store.";
+        assertion = cfg.noAuth || (cfg.adminPasswordFile != null && runtimePath cfg.adminPasswordFile);
+        message = "services.omnigent requires adminPasswordFile for accounts bootstrap; it must be an absolute runtime path outside the Nix store.";
+      }
+      {
+        assertion = cfg.baseUrl == null || authValidation.url cfg.baseUrl;
+        message = "services.omnigent.baseUrl must be an absolute HTTP(S) URL with a valid port and without credentials, query, or fragment.";
+      }
+      {
+        assertion = cfg.noAuth || authValidation.username cfg.adminUsername;
+        message = "services.omnigent.adminUsername must be a nonreserved lowercase account name of at most 64 characters.";
+      }
+      {
+        assertion =
+          !(lib.elem cfg.host [
+            "0.0.0.0"
+            "::"
+          ])
+          || cfg.noAuth
+          || cfg.baseUrl != null;
+        message = "services.omnigent.baseUrl is required when binding to a wildcard address.";
       }
       {
         assertion =
           runtimePath cfg.dataDir
           && builtins.match "/(var/lib|srv|opt|mnt)/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*" cfg.dataDir != null;
         message = "services.omnigent.dataDir must be a dedicated directory below /var/lib, /srv, /opt or /mnt, with simple path components (no dot components).";
-      }
-      {
-        assertion =
-          cfg.environmentFile == null
-          || (
-            lib.hasPrefix "/" cfg.environmentFile && !(lib.hasPrefix builtins.storeDir cfg.environmentFile)
-          );
-        message = "services.omnigent.environmentFile must be an absolute runtime path outside the Nix store.";
       }
     ];
     environment.systemPackages = [ cfg.package ];
@@ -217,6 +242,8 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       environment = {
+        OMNIGENT_AUTH_PROVIDER = if cfg.noAuth then "header" else "accounts";
+        OMNIGENT_LOCAL_SINGLE_USER = if cfg.noAuth then "1" else "0";
         HOME = cfg.dataDir;
         OMNIGENT_DATA_DIR = cfg.dataDir;
         OMNIGENT_CONFIG_HOME = "${cfg.dataDir}/config";
@@ -228,9 +255,9 @@ in
         ReadWritePaths = [ cfg.dataDir ];
         WorkingDirectory = cfg.dataDir;
         UMask = "0077";
-        ExecStart = if cfg.adminPasswordFile == null then command else launcher;
+        ExecStart = if cfg.noAuth then command else "${launcher}";
         LoadCredential = lib.optional (
-          cfg.adminPasswordFile != null
+          !cfg.noAuth && cfg.adminPasswordFile != null
         ) "admin-password:${cfg.adminPasswordFile}";
         Restart = "on-failure";
         RestartSec = 5;
@@ -244,9 +271,6 @@ in
         RestrictSUIDSGID = true;
         # Not an agent-host sandbox: do not impose namespace restrictions that
         # silently preclude bubblewrap. Local host integration is separate.
-      }
-      // lib.optionalAttrs (cfg.environmentFile != null) {
-        EnvironmentFile = cfg.environmentFile;
       };
     };
   };

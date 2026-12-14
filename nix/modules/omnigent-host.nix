@@ -7,21 +7,53 @@
 let
   cfg = config.services.omnigent-host;
   defaultUser = "omnigent-host";
+  authValidation = import ../auth-validation.nix { inherit lib; };
   runtimePath = p: lib.hasPrefix "/" p && !(lib.hasPrefix builtins.storeDir p);
   service = config.systemd.services.omnigent-host;
-  harnessNames = [ "pi" "codex" "claude-code" ];
+  harnessNames = [
+    "pi"
+    "codex"
+    "claude-code"
+  ];
   enabledHarnesses = lib.filter (name: cfg.setup.harnesses.${name}.enable) harnessNames;
-  harnessPackages = lib.concatMap (name:
-    let harness = cfg.setup.harnesses.${name};
-    in lib.optional harness.enable harness.package
+  harnessPackages = lib.concatMap (
+    name:
+    let
+      harness = cfg.setup.harnesses.${name};
+    in
+    lib.optional harness.enable harness.package
   ) harnessNames;
+  startupAuth = pkgs.writeShellApplication {
+    name = "omnigent-host-authenticate";
+    runtimeInputs = [ pkgs.python3 ];
+    text = ''
+      exec python ${../host-auth.py} ${
+        lib.escapeShellArgs [
+          cfg.serverUrl
+          cfg.username
+        ]
+      } "$CREDENTIALS_DIRECTORY/host-password"
+    '';
+  };
   reconcileProviders = pkgs.writeShellApplication {
     name = "omnigent-reconcile-harness-providers";
     runtimeInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
     text = ''
-      export OMNIGENT_ENABLED_HARNESSES='${builtins.toJSON (lib.concatMap (name:
-        lib.optional cfg.setup.harnesses.${name}.enable ({ pi = "pi"; codex = "codex"; claude-code = "claude"; }.${name})
-      ) harnessNames)}'
+      export OMNIGENT_ENABLED_HARNESSES='${
+        builtins.toJSON (
+          lib.concatMap (
+            name:
+            lib.optional cfg.setup.harnesses.${name}.enable (
+              {
+                pi = "pi";
+                codex = "codex";
+                claude-code = "claude";
+              }
+              .${name}
+            )
+          ) harnessNames
+        )
+      }'
       exec python ${../reconcile-harness-providers.py}
     '';
   };
@@ -56,7 +88,6 @@ let
               "--property=UMask=0077"
             ]
             ++ lib.mapAttrsToList (name: value: "--property=Environment=${name}=${value}") service.environment
-            ++ lib.optional (cfg.environmentFile != null) "--property=EnvironmentFile=${cfg.environmentFile}"
             ++ [
               (lib.getExe cfg.package)
               action
@@ -106,24 +137,38 @@ in
       default = { };
       description = "Native-auth CLI harnesses installed for the host.";
       type = lib.types.submodule {
-        options = lib.genAttrs harnessNames (name: lib.mkOption {
-          default = { };
-          type = lib.types.submodule {
-            options = {
-              enable = lib.mkEnableOption "${name} harness";
-              package = lib.mkOption {
-                type = lib.types.package;
-                default = { pi = pkgs.pi-coding-agent; codex = pkgs.codex; claude-code = pkgs.claude-code; }.${name};
+        options = lib.genAttrs harnessNames (
+          name:
+          lib.mkOption {
+            default = { };
+            type = lib.types.submodule {
+              options = {
+                enable = lib.mkEnableOption "${name} harness";
+                package = lib.mkOption {
+                  type = lib.types.package;
+                  default =
+                    {
+                      pi = pkgs.pi-coding-agent;
+                      codex = pkgs.codex;
+                      claude-code = pkgs.claude-code;
+                    }
+                    .${name};
+                };
               };
             };
-          };
-        });
+          }
+        );
       };
     };
-    environmentFile = lib.mkOption {
+    username = lib.mkOption {
+      type = lib.types.str;
+      default = "admin";
+      description = "Accounts username for unattended startup login.";
+    };
+    passwordFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Absolute runtime systemd EnvironmentFile outside the store. Provision separately, root-owned mode 0600. Never override HOME or Omnigent path variables unless interactive setup uses the same values.";
+      description = "Runtime accounts password file for unattended startup login, loaded through systemd credentials.";
     };
   };
   config = lib.mkIf cfg.enable {
@@ -137,12 +182,16 @@ in
         message = "services.omnigent-host.home must be a usable absolute home outside the store.";
       }
       {
-        assertion = builtins.match "https?://.+" cfg.serverUrl != null;
-        message = "services.omnigent-host.serverUrl must be an explicit HTTP(S) URL.";
+        assertion = authValidation.url cfg.serverUrl;
+        message = "services.omnigent-host.serverUrl must be an absolute HTTP(S) URL without credentials, query, or fragment.";
       }
       {
-        assertion = cfg.environmentFile == null || runtimePath cfg.environmentFile;
-        message = "services.omnigent-host.environmentFile must be an absolute runtime path outside the Nix store.";
+        assertion = cfg.passwordFile == null || authValidation.username cfg.username;
+        message = "services.omnigent-host.username must be a nonreserved lowercase account name of at most 64 characters.";
+      }
+      {
+        assertion = cfg.passwordFile == null || runtimePath cfg.passwordFile;
+        message = "services.omnigent-host.passwordFile must be an absolute runtime path outside the Nix store.";
       }
     ];
     environment.systemPackages = [
@@ -167,17 +216,24 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      path = lib.optional cfg.setup.harnesses.pi.enable pkgs.nodejs ++ harnessPackages ++ [
-        cfg.package
-        pkgs.git
-        pkgs.tmux
-        pkgs.bubblewrap
-      ]
-      ++ cfg.packages;
+      path =
+        lib.optional cfg.setup.harnesses.pi.enable pkgs.nodejs
+        ++ harnessPackages
+        ++ [
+          cfg.package
+          pkgs.git
+          pkgs.tmux
+          pkgs.bubblewrap
+        ]
+        ++ cfg.packages;
       environment.HOME = cfg.home;
       environment.OMNIGENT_ENABLED_HARNESSES = "[]";
       serviceConfig = {
-        ExecStartPre = lib.getExe reconcileProviders;
+        ExecStartPre = [
+          (lib.getExe reconcileProviders)
+        ]
+        ++ lib.optional (cfg.passwordFile != null) (lib.getExe startupAuth);
+        LoadCredential = lib.optional (cfg.passwordFile != null) "host-password:${cfg.passwordFile}";
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
@@ -195,8 +251,7 @@ in
         RestartSec = 5;
         # Agents need homes, projects, Nix store executables and bubblewrap
         # user namespaces. Isolation belongs to the upstream agent sandbox.
-      }
-      // lib.optionalAttrs (cfg.environmentFile != null) { EnvironmentFile = cfg.environmentFile; };
+      };
     };
   };
 }

@@ -11,7 +11,14 @@ let
       system = pkgs.stdenv.hostPlatform.system;
       modules = [
         module
-        { system.stateVersion = "26.05"; }
+        {
+          system.stateVersion = "26.05";
+          boot.loader.grub.enable = false;
+          fileSystems."/" = {
+            device = "none";
+            fsType = "tmpfs";
+          };
+        }
         extra
       ];
     }).config;
@@ -21,7 +28,6 @@ let
       enable = true;
       user = "alice";
       group = "users";
-      environmentFile = "/run/host.env";
     };
     users.users.alice = {
       isNormalUser = true;
@@ -37,34 +43,99 @@ let
     services.omnigent-host = {
       enable = true;
       setup.harnesses = {
-        pi = { enable = true; package = piStub; };
-        codex = { enable = true; package = codexStub; };
-        claude-code = { enable = true; package = claudeStub; };
+        pi = {
+          enable = true;
+          package = piStub;
+        };
+        codex = {
+          enable = true;
+          package = codexStub;
+        };
+        claude-code = {
+          enable = true;
+          package = claudeStub;
+        };
       };
       packages = [ additionalStub ];
     };
   };
   harnessService = withHarnesses.systemd.services.omnigent-host;
   svc = enabled.systemd.services.omnigent-host;
+  authenticated =
+    (evaluate {
+      services.omnigent-host = {
+        enable = true;
+        passwordFile = "/run/password";
+      };
+    }).systemd.services.omnigent-host;
   helperNames = c: map (p: p.meta.mainProgram or p.pname or p.name) c.environment.systemPackages;
-  harnessReconciliationTests = pkgs.runCommand "omnigent-harness-reconciliation-tests" {
-    nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
-  } ''
-    cp ${./test-reconcile-harness-providers.py} test-reconcile-harness-providers.py
-    cp ${./reconcile-harness-providers.py} reconcile-harness-providers.py
-    python test-reconcile-harness-providers.py
-    touch $out
-  '';
+  harnessReconciliationTests =
+    pkgs.runCommand "omnigent-harness-reconciliation-tests"
+      {
+        nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
+      }
+      ''
+        cp ${./test-reconcile-harness-providers.py} test-reconcile-harness-providers.py
+        cp ${./reconcile-harness-providers.py} reconcile-harness-providers.py
+        python test-reconcile-harness-providers.py
+        touch $out
+      '';
 in
 {
+  host-auth-tests =
+    pkgs.runCommand "omnigent-host-auth-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        cp ${./host-auth.py} host-auth.py
+        cp ${./test-host-auth.py} test-host-auth.py
+        python test-host-auth.py
+        touch $out
+      '';
   harness-reconciliation-tests = harnessReconciliationTests;
   host-evaluation =
-    assert builtins.all (p: builtins.elem p harnessService.path) [ piStub codexStub claudeStub pkgs.nodejs ];
-    assert pkgs.lib.lists.findFirstIndex (p: p == piStub) (-1) harnessService.path
+    assert builtins.all (a: a.assertion) enabled.assertions;
+    assert builtins.all (p: builtins.elem p harnessService.path) [
+      piStub
+      codexStub
+      claudeStub
+      pkgs.nodejs
+    ];
+    assert
+      pkgs.lib.lists.findFirstIndex (p: p == piStub) (-1) harnessService.path
       < pkgs.lib.lists.findFirstIndex (p: p == additionalStub) (-1) harnessService.path;
     assert harnessService.serviceConfig.User == "omnigent-host";
-    assert harnessService.serviceConfig.ExecStartPre != "";
-    assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext "${piStub}/bin") harnessService.environment.PATH;
+    assert builtins.length harnessService.serviceConfig.ExecStartPre == 1;
+    assert builtins.length authenticated.serviceConfig.ExecStartPre == 2;
+    assert authenticated.serviceConfig.LoadCredential == [ "host-password:/run/password" ];
+    assert !(svc.serviceConfig ? EnvironmentFile);
+    assert builtins.all
+      (
+        value:
+        !(builtins.all (a: a.assertion)
+          (evaluate {
+            services.omnigent-host = {
+              enable = true;
+              serverUrl = value;
+            };
+          }).assertions
+        )
+      )
+      [
+        "http://user:password@server"
+        "http://server:99999"
+        "http://server?query"
+      ];
+    assert
+      !(builtins.all (a: a.assertion)
+        (evaluate {
+          services.omnigent-host = {
+            enable = true;
+            passwordFile = "/run/password";
+            username = "local";
+          };
+        }).assertions
+      );
+    assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext "${piStub}/bin")
+      harnessService.environment.PATH;
     assert !((evaluate { }).systemd.services ? omnigent-host);
     assert enabled.users.users.omnigent-host.home == "/var/lib/omnigent-host";
     assert enabled.users.groups ? omnigent-host;
@@ -111,7 +182,6 @@ in
     assert !(custom.users.users ? omnigent-host);
     assert !(custom.users.groups ? omnigent-host);
     assert custom.systemd.tmpfiles.rules == (evaluate { }).systemd.tmpfiles.rules;
-    assert custom.systemd.services.omnigent-host.serviceConfig.EnvironmentFile == "/run/host.env";
     assert pkgs.lib.hasInfix "host --server http://127.0.0.1:6767 --no-open --non-interactive"
       svc.serviceConfig.ExecStart;
     assert builtins.all (p: builtins.elem p svc.path) [
@@ -126,7 +196,7 @@ in
           (evaluate {
             services.omnigent-host = {
               enable = true;
-              environmentFile = value;
+              passwordFile = value;
             };
           }).assertions
         )
@@ -151,7 +221,6 @@ in
         user = "alice";
         group = "users";
         serverUrl = "https://omnigent.example.test";
-        environmentFile = "/run/host-helper.env";
         packages = [ (pkgs.writeShellScriptBin "host-extra-tool" "exit 0") ];
         package = pkgs.writeShellApplication {
           name = "omnigent";
@@ -164,7 +233,6 @@ in
             test "$(id -gn)" = users
             test "$HOME" = /home/alice
             test "$PWD" = /home/alice
-            test "$HELPER_FIXTURE" = runtime-value
             test "$OMNIGENT_CONFIG_HOME" = /home/alice/custom-config
             test -t 0
             command -v git tmux bwrap host-extra-tool >/dev/null
@@ -173,9 +241,6 @@ in
         };
       };
       systemd.services.omnigent-host.environment.OMNIGENT_CONFIG_HOME = "/home/alice/custom-config";
-      systemd.tmpfiles.rules = [
-        "f /run/host-helper.env 0600 root root - HELPER_FIXTURE=runtime-value"
-      ];
       environment.systemPackages = [ pkgs.util-linux ];
       virtualisation.memorySize = 1024;
     };
@@ -194,7 +259,6 @@ in
       machine.succeed("script -q -e -c omnigent-host-login /dev/null")
       machine.succeed("test $(stat -c %U /home/alice/login-result) = alice")
       machine.succeed("test $(wc -l < /home/alice/login-result) = 2; grep -x login /home/alice/login-result; grep -x https://omnigent.example.test /home/alice/login-result")
-      machine.succeed("test $(stat -c %a /run/host-helper.env) = 600")
       machine.fail("systemctl is-active omnigent-host")
     '';
   };
@@ -206,8 +270,17 @@ in
         module
         serverModule
       ];
-      services.omnigent.enable = true;
-      services.omnigent-host.enable = true;
+      services.omnigent = {
+        enable = true;
+        adminPasswordFile = "/run/omnigent-password";
+        host = "0.0.0.0";
+        baseUrl = "http://browser-only.local:6767";
+      };
+      services.omnigent-host = {
+        enable = true;
+        passwordFile = "/run/omnigent-password";
+      };
+      systemd.tmpfiles.rules = [ "f /run/omnigent-password 0600 root root - integration-test-password" ];
       environment.systemPackages = [
         pkgs.curl
         pkgs.jq
@@ -219,9 +292,11 @@ in
       machine.start()
       machine.wait_for_unit("omnigent.service", timeout=60)
       machine.wait_for_unit("omnigent-host.service", timeout=60)
-      online = "curl -fsS http://127.0.0.1:6767/v1/hosts | jq -e '.hosts | any(.status == \"online\")'"
+      online = "TOKEN=$(jq -r 'to_entries[0].value.token' /var/lib/omnigent-host/.omnigent/auth_tokens.json); printf 'Authorization: Bearer %s\\n' \"$TOKEN\" >/tmp/omnigent-auth-header; curl -fsS -H @/tmp/omnigent-auth-header http://127.0.0.1:6767/v1/hosts | jq -e '.hosts | any(.status == \"online\")'"
       machine.wait_until_succeeds(online, timeout=60)
       machine.succeed("test $(stat -c %U /var/lib/omnigent-host/.omnigent/config.yaml) = omnigent-host")
+      machine.succeed("test $(stat -c %a /var/lib/omnigent-host/.omnigent/auth_tokens.json) = 600")
+      machine.succeed("jq -e '.\"http://127.0.0.1:6767\".user_id == \"admin\"' /var/lib/omnigent-host/.omnigent/auth_tokens.json > /dev/null")
       before = machine.succeed("sha256sum /var/lib/omnigent-host/.omnigent/config.yaml")
       machine.succeed("systemctl restart omnigent-host")
       machine.wait_for_unit("omnigent-host.service", timeout=60)
@@ -230,7 +305,6 @@ in
       machine.succeed("systemd-run --wait --pipe -p User=omnigent-host -p Environment=HOME=/var/lib/omnigent-host ${pkgs.bubblewrap}/bin/bwrap --unshare-user --ro-bind / / ${pkgs.coreutils}/bin/true")
       machine.succeed("systemd-run --wait --pipe -p User=omnigent-host -p Environment=HOME=/var/lib/omnigent-host ${pkgs.bash}/bin/bash -c '${pkgs.tmux}/bin/tmux -L test new-session -d -s test && ${pkgs.tmux}/bin/tmux -L test has-session -t test && ${pkgs.tmux}/bin/tmux -L test kill-server'")
       machine.succeed("systemctl stop omnigent-host")
-      machine.succeed("script -q -e -c omnigent-host-login /dev/null")
       machine.succeed("test $(stat -c %U /var/lib/omnigent-host/.omnigent/config.yaml) = omnigent-host")
     '';
   };
